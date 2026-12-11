@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AthleticLIVE / field.tf -> OBS Auto Scene Switcher
 // @namespace    https://github.com/
-// @version      1.4.0
-// @description  Reads active track event & heat from sb.athletic.live or field.tf, switches OBS scenes, sets recording filename, triggers recording (+ optional 5s Replay Buffer) on USB audio gun peak, and handles false starts.
+// @version      1.5.0
+// @description  Reads active track event, heat, and clock from sb.athletic.live or field.tf, switches OBS scenes, sets recording filename, triggers recording (+ 5s Replay Buffer) on USB audio gun peak, and auto-stops on event change, clock reset to 0.0, or false start.
 // @match        https://sb.athletic.live/*
 // @match        https://field.tf/*
 // @grant        none
@@ -40,9 +40,20 @@
       .slice(0, 80);
   }
 
-  function extractEventAndHeat(customSelector, heatSelector) {
+  function parseClockSeconds(str) {
+    const s = (str || '').trim();
+    // Matches "12.34", "0.0", "1:23.45", "12:34"
+    let m = s.match(/^(\d{1,2}):(\d{2}(?:\.\d+)?)$/);
+    if (m) return Number(m[1]) * 60 + Number(m[2]);
+    m = s.match(/^(\d{1,3}\.\d{1,2})$/);
+    if (m) return Number(m[1]);
+    return null;
+  }
+
+  function extractBoardState(customSelector, heatSelector) {
     let eventTitle = '';
     let heatText = '';
+    let clockSeconds = null;
 
     if (customSelector) {
       const el = document.querySelector(customSelector);
@@ -84,7 +95,7 @@
       .filter(Boolean);
 
     for (const line of lines) {
-      if (line.includes('OBS Auto-Switcher') || line.startsWith('Detected:')) continue;
+      if (line.includes('OBS Auto-Switcher') || line.startsWith('Detected:') || line.startsWith('Audio')) continue;
       if (!eventTitle) {
         const kind = classifyEvent(line);
         if (kind === 'sprint' || kind === 'distance') eventTitle = line;
@@ -93,14 +104,17 @@
         const match = line.match(HEAT_PATTERN);
         if (match) heatText = match[0];
       }
-      if (eventTitle && heatText) break;
+      if (clockSeconds === null) {
+        const c = parseClockSeconds(line);
+        if (c !== null) clockSeconds = c;
+      }
     }
 
     if (eventTitle && heatText && eventTitle.toLowerCase().includes(heatText.toLowerCase())) {
       heatText = '';
     }
 
-    return { eventTitle, heatText };
+    return { eventTitle, heatText, clockSeconds };
   }
 
   // --- Floating Control Panel ---
@@ -111,7 +125,7 @@
   const panel = document.createElement('div');
   panel.style.cssText = [
     'position:fixed', 'bottom:14px', 'right:14px', 'z-index:999999',
-    'width:300px', 'background:#0f172a', 'color:#f8fafc',
+    'width:305px', 'background:#0f172a', 'color:#f8fafc',
     'border:1px solid #334155', 'border-radius:10px', 'padding:10px',
     'font:12px/1.4 system-ui,sans-serif', 'box-shadow:0 10px 25px rgba(0,0,0,0.45)'
   ].join(';');
@@ -135,7 +149,7 @@
       <input id="ftfSelector" placeholder="Event CSS Selector (optional)" style="${inputStyle}">
       <input id="ftfHeatSelector" placeholder="Heat CSS Selector (optional)" style="${inputStyle}">
       <div style="display:flex;gap:5px;margin-bottom:5px;">
-        <input id="ftfAudioInput" placeholder="OBS Audio Source (e.g. USB 3.0)" style="flex:2;padding:5px;border-radius:5px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box;">
+        <input id="ftfAudioInput" placeholder="OBS Audio Source (e.g. USB)" style="flex:2;padding:5px;border-radius:5px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box;">
         <input id="ftfPeakDb" type="number" step="1" placeholder="-6 dB" title="Gun Peak Threshold (dB)" style="flex:1;padding:5px;border-radius:5px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box;">
       </div>
       <label style="display:flex;align-items:center;gap:6px;margin-bottom:4px;font-size:11px;color:#cbd5e1;cursor:pointer;">
@@ -145,6 +159,14 @@
       <label style="display:flex;align-items:center;gap:6px;margin-bottom:4px;font-size:11px;color:#cbd5e1;cursor:pointer;">
         <input id="ftfUseReplay" type="checkbox">
         Save 5s Replay Buffer on Gun Peak
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;margin-bottom:4px;font-size:11px;color:#cbd5e1;cursor:pointer;">
+        <input id="ftfStopOnNext" type="checkbox">
+        Auto-stop Rec on Event/Heat Change
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;margin-bottom:4px;font-size:11px;color:#cbd5e1;cursor:pointer;">
+        <input id="ftfStopOnZero" type="checkbox">
+        Auto-stop Rec on Clock Reset (0.0)
       </label>
       <label style="display:flex;align-items:center;gap:6px;margin-bottom:6px;font-size:11px;color:#cbd5e1;cursor:pointer;">
         <input id="ftfRecallGun" type="checkbox">
@@ -175,6 +197,8 @@
   const peakDbEl = panel.querySelector('#ftfPeakDb');
   const renameRecEl = panel.querySelector('#ftfRenameRec');
   const useReplayEl = panel.querySelector('#ftfUseReplay');
+  const stopOnNextEl = panel.querySelector('#ftfStopOnNext');
+  const stopOnZeroEl = panel.querySelector('#ftfStopOnZero');
   const recallGunEl = panel.querySelector('#ftfRecallGun');
   const statusEl = panel.querySelector('#ftfObsStatus');
   const connectBtn = panel.querySelector('#ftfConnectBtn');
@@ -191,9 +215,11 @@
   selectorEl.value = saved.selector || '';
   heatSelectorEl.value = saved.heatSelector || '';
   audioInputEl.value = saved.audioInput || 'USB';
-  peakDbEl.value = saved.peakDb !== undefined ? saved.peakDb : '-6';
+  peakDbEl.value = saved.peakDb !== undefined ? saved.peakDb : '-25';
   renameRecEl.checked = saved.renameRec !== undefined ? Boolean(saved.renameRec) : true;
   useReplayEl.checked = saved.useReplay !== undefined ? Boolean(saved.useReplay) : true;
+  stopOnNextEl.checked = saved.stopOnNext !== undefined ? Boolean(saved.stopOnNext) : true;
+  stopOnZeroEl.checked = saved.stopOnZero !== undefined ? Boolean(saved.stopOnZero) : true;
   recallGunEl.checked = saved.recallGun !== undefined ? Boolean(saved.recallGun) : false;
   let autoEnabled = Boolean(saved.autoEnabled);
   let gunEnabled = Boolean(saved.gunEnabled);
@@ -216,6 +242,8 @@
       peakDb: peakDbEl.value,
       renameRec: renameRecEl.checked,
       useReplay: useReplayEl.checked,
+      stopOnNext: stopOnNextEl.checked,
+      stopOnZero: stopOnZeroEl.checked,
       recallGun: recallGunEl.checked,
       autoEnabled,
       gunEnabled
@@ -223,7 +251,7 @@
   }
   [
     obsUrlEl, sprintEl, distEl, otherEl, selectorEl, heatSelectorEl,
-    audioInputEl, peakDbEl, renameRecEl, useReplayEl, recallGunEl
+    audioInputEl, peakDbEl, renameRecEl, useReplayEl, stopOnNextEl, stopOnZeroEl, recallGunEl
   ].forEach(el => el.addEventListener('change', save));
 
   function updateToggleUI() {
@@ -244,6 +272,7 @@
   let isRecording = false;
   let gunStartTime = 0;
   let rearmCooldownUntil = 0;
+  let sawRunningClock = false;
 
   async function sha256Base64(str) {
     const buf = new TextEncoder().encode(str);
@@ -259,12 +288,13 @@
     }));
   }
 
-  function triggerFalseStart(reason) {
+  function stopAndRearm(reason) {
     if (!obsReady) return;
     if (isRecording) {
       sendObsRequest('StopRecord');
     }
     gunStartTime = 0;
+    sawRunningClock = false;
     rearmCooldownUntil = Date.now() + 1500;
     if (gunEnabled && useReplayEl.checked) {
       sendObsRequest('StartReplayBuffer');
@@ -273,7 +303,7 @@
     audioMeterEl.style.color = '#ef4444';
   }
 
-  falseStartBtn.addEventListener('click', () => triggerFalseStart('False Start'));
+  falseStartBtn.addEventListener('click', () => stopAndRearm('False Start'));
 
   toggleBtn.addEventListener('click', () => {
     autoEnabled = !autoEnabled;
@@ -318,16 +348,15 @@
     if (now < rearmCooldownUntil) return;
 
     if (!isRecording) {
-      // First gun shot -> start recording (+ 5s Replay Buffer)
       gunStartTime = now;
-      rearmCooldownUntil = now + 1500; // ignore 1.5s echo
+      sawRunningClock = false;
+      rearmCooldownUntil = now + 1500;
       if (useReplayEl.checked) sendObsRequest('SaveReplayBuffer');
       sendObsRequest('StartRecord');
       audioMeterEl.textContent = `GUN PEAK (${db.toFixed(1)} dB) -> Recording!`;
       audioMeterEl.style.color = '#22c55e';
     } else if (recallGunEl.checked && gunStartTime > 0 && now - gunStartTime <= 10000) {
-      // Recall gun within 1.5s-10s -> stop and re-arm for restart
-      triggerFalseStart('Recall Gun');
+      stopAndRearm('Recall Gun');
     }
   }
 
@@ -363,7 +392,10 @@
           handleVolumeMeters(msg.d.eventData?.inputs);
         } else if (msg.d.eventType === 'RecordStateChanged') {
           isRecording = Boolean(msg.d.eventData?.outputActive);
-          if (!isRecording) gunStartTime = 0;
+          if (!isRecording) {
+            gunStartTime = 0;
+            sawRunningClock = false;
+          }
         }
       }
     };
@@ -390,21 +422,44 @@
 
   let lastKey = '';
   function checkAndSwitch(force = false) {
-    const { eventTitle, heatText } = extractEventAndHeat(
+    const { eventTitle, heatText, clockSeconds } = extractBoardState(
       selectorEl.value.trim(),
       heatSelectorEl.value.trim()
     );
+
+    // Check clock reset to 0.0 while recording
+    if (isRecording && clockSeconds !== null) {
+      if (clockSeconds >= 2.0) {
+        sawRunningClock = true;
+      } else if (stopOnZeroEl.checked && sawRunningClock && clockSeconds <= 0.1) {
+        stopAndRearm('Clock Reset (0.0)');
+      }
+    }
+
     if (!eventTitle) return;
 
     const key = `${eventTitle}||${heatText}`;
     if (!force && key === lastKey) return;
+
+    const hadPreviousEvent = Boolean(lastKey);
     lastKey = key;
 
     const kind = classifyEvent(eventTitle);
     const label = [eventTitle, heatText].filter(Boolean).join(' - ');
     liveInfoEl.textContent = `Detected: ${label} (${kind.toUpperCase()})`;
 
-    if (!autoEnabled || !obsReady) return;
+    if (!obsReady) return;
+
+    // Auto-stop current recording when moving to a new event/heat
+    if (!force && hadPreviousEvent && stopOnNextEl.checked && isRecording) {
+      stopAndRearm('Next Event/Heat');
+    }
+
+    if (renameRecEl.checked) {
+      setOBSRecordingFilename(eventTitle, heatText);
+    }
+
+    if (!autoEnabled) return;
     if (kind === 'sprint' && sprintEl.value.trim()) {
       sendObsRequest('SetCurrentProgramScene', { sceneName: sprintEl.value.trim() });
     } else if (kind === 'distance' && distEl.value.trim()) {
@@ -412,13 +467,9 @@
     } else if (kind === 'other' && otherEl.value.trim()) {
       sendObsRequest('SetCurrentProgramScene', { sceneName: otherEl.value.trim() });
     }
-
-    if (renameRecEl.checked) {
-      setOBSRecordingFilename(eventTitle, heatText);
-    }
   }
 
   const observer = new MutationObserver(() => checkAndSwitch(false));
   observer.observe(document.body, { childList: true, subtree: true, characterData: true });
-  setInterval(() => checkAndSwitch(false), 1500);
+  setInterval(() => checkAndSwitch(false), 500);
 })();
