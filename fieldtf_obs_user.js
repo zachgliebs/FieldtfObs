@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AthleticLIVE / field.tf -> OBS Auto Scene Switcher
 // @namespace    https://github.com/
-// @version      1.1.0
-// @description  Reads the active track event from sb.athletic.live or field.tf and auto-switches OBS scenes (Sprint vs. Distance) via OBS WebSocket v5.
+// @version      1.4.0
+// @description  Reads active track event & heat from sb.athletic.live or field.tf, switches OBS scenes, sets recording filename, triggers recording (+ optional 5s Replay Buffer) on USB audio gun peak, and handles false starts.
 // @match        https://sb.athletic.live/*
 // @match        https://field.tf/*
 // @grant        none
@@ -21,6 +21,7 @@
     /\b(55|60|100|110|200|300|400)\s*m?\b/i,
     /\b(dash|sprint|hurdles?|4\s*x\s*100|4\s*x\s*200|4\s*x\s*400|4x100|4x200|4x400|shuttle)\b/i
   ];
+  const HEAT_PATTERN = /\b(heat|section|flight)\s*#?\s*\d+(?:\s*(?:of|\/)\s*\d+)?\b/i;
 
   function classifyEvent(title) {
     const clean = (title || '').trim();
@@ -30,48 +31,76 @@
     return 'other';
   }
 
-  function extractEventText(customSelector) {
-    // 1. If user specified a CSS selector, read it directly
+  function sanitizeFilename(str) {
+    return (str || '')
+      .replace(/[\\/:*?"<>|%]/g, '_')
+      .replace(/\s+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 80);
+  }
+
+  function extractEventAndHeat(customSelector, heatSelector) {
+    let eventTitle = '';
+    let heatText = '';
+
     if (customSelector) {
       const el = document.querySelector(customSelector);
-      if (el && el.textContent.trim()) return el.textContent.trim();
+      if (el && el.textContent.trim()) eventTitle = el.textContent.trim();
+    }
+    if (heatSelector) {
+      const el = document.querySelector(heatSelector);
+      if (el && el.textContent.trim()) heatText = el.textContent.trim();
     }
 
-    // 2. Shadow DOM check (for field.tf / Ionic)
-    const shadowFound = [];
-    function walkShadow(root) {
-      if (!root) return;
-      for (const el of root.querySelectorAll('.toolbar-title')) {
-        const slot = el.querySelector('slot');
-        const text = slot
-          ? slot.assignedNodes({ flatten: true }).map(n => (n.textContent || '').trim()).filter(Boolean).join(' ').trim()
-          : (el.textContent || '').trim();
-        if (text) shadowFound.push(text);
+    if (!eventTitle) {
+      const shadowFound = [];
+      function walkShadow(root) {
+        if (!root) return;
+        for (const el of root.querySelectorAll('.toolbar-title')) {
+          const slot = el.querySelector('slot');
+          const text = slot
+            ? slot.assignedNodes({ flatten: true }).map(n => (n.textContent || '').trim()).filter(Boolean).join(' ').trim()
+            : (el.textContent || '').trim();
+          if (text) shadowFound.push(text);
+        }
+        for (const node of root.querySelectorAll('*')) {
+          if (node.shadowRoot) walkShadow(node.shadowRoot);
+        }
       }
-      for (const node of root.querySelectorAll('*')) {
-        if (node.shadowRoot) walkShadow(node.shadowRoot);
+      walkShadow(document);
+      for (const t of shadowFound) {
+        const kind = classifyEvent(t);
+        if (kind === 'sprint' || kind === 'distance') {
+          eventTitle = t;
+          break;
+        }
       }
-    }
-    walkShadow(document);
-    for (const t of shadowFound) {
-      const kind = classifyEvent(t);
-      if (kind === 'sprint' || kind === 'distance') return t;
     }
 
-    // 3. Scan visible page lines (for sb.athletic.live and standard boards)
     const lines = (document.body?.innerText || '')
       .split(/\r?\n/)
       .map(s => s.trim())
       .filter(Boolean);
 
     for (const line of lines) {
-      // Ignore our own floating control panel
       if (line.includes('OBS Auto-Switcher') || line.startsWith('Detected:')) continue;
-      const kind = classifyEvent(line);
-      if (kind === 'sprint' || kind === 'distance') return line;
+      if (!eventTitle) {
+        const kind = classifyEvent(line);
+        if (kind === 'sprint' || kind === 'distance') eventTitle = line;
+      }
+      if (!heatText) {
+        const match = line.match(HEAT_PATTERN);
+        if (match) heatText = match[0];
+      }
+      if (eventTitle && heatText) break;
     }
 
-    return '';
+    if (eventTitle && heatText && eventTitle.toLowerCase().includes(heatText.toLowerCase())) {
+      heatText = '';
+    }
+
+    return { eventTitle, heatText };
   }
 
   // --- Floating Control Panel ---
@@ -82,10 +111,12 @@
   const panel = document.createElement('div');
   panel.style.cssText = [
     'position:fixed', 'bottom:14px', 'right:14px', 'z-index:999999',
-    'width:275px', 'background:#0f172a', 'color:#f8fafc',
+    'width:300px', 'background:#0f172a', 'color:#f8fafc',
     'border:1px solid #334155', 'border-radius:10px', 'padding:10px',
     'font:12px/1.4 system-ui,sans-serif', 'box-shadow:0 10px 25px rgba(0,0,0,0.45)'
   ].join(';');
+
+  const inputStyle = 'width:100%;margin-bottom:5px;padding:5px;border-radius:5px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box;';
 
   panel.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
@@ -96,16 +127,36 @@
       </div>
     </div>
     <div id="ftfBody">
-      <input id="ftfObsUrl" placeholder="ws://127.0.0.1:4455" style="width:100%;margin-bottom:5px;padding:5px;border-radius:5px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box;">
-      <input id="ftfObsPass" type="password" placeholder="OBS Password (optional)" style="width:100%;margin-bottom:5px;padding:5px;border-radius:5px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box;">
-      <input id="ftfSprintScene" placeholder="Sprint Scene Name" style="width:100%;margin-bottom:5px;padding:5px;border-radius:5px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box;">
-      <input id="ftfDistScene" placeholder="Distance Scene Name" style="width:100%;margin-bottom:5px;padding:5px;border-radius:5px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box;">
-      <input id="ftfOtherScene" placeholder="Fallback Scene (optional)" style="width:100%;margin-bottom:5px;padding:5px;border-radius:5px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box;">
-      <input id="ftfSelector" placeholder="CSS Selector (optional, auto if blank)" style="width:100%;margin-bottom:6px;padding:5px;border-radius:5px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box;">
-      <div style="display:flex;gap:6px;margin-bottom:6px;">
-        <button id="ftfConnectBtn" style="flex:1;padding:6px;border:none;border-radius:5px;background:#38bdf8;color:#0f172a;font-weight:700;cursor:pointer;">Connect OBS</button>
-        <button id="ftfToggleBtn" style="flex:1;padding:6px;border:none;border-radius:5px;background:#334155;color:#fff;font-weight:600;cursor:pointer;">Auto: OFF</button>
+      <input id="ftfObsUrl" placeholder="ws://127.0.0.1:4455" style="${inputStyle}">
+      <input id="ftfObsPass" type="password" placeholder="OBS Password (optional)" style="${inputStyle}">
+      <input id="ftfSprintScene" placeholder="Sprint Scene Name" style="${inputStyle}">
+      <input id="ftfDistScene" placeholder="Distance Scene Name" style="${inputStyle}">
+      <input id="ftfOtherScene" placeholder="Fallback Scene (optional)" style="${inputStyle}">
+      <input id="ftfSelector" placeholder="Event CSS Selector (optional)" style="${inputStyle}">
+      <input id="ftfHeatSelector" placeholder="Heat CSS Selector (optional)" style="${inputStyle}">
+      <div style="display:flex;gap:5px;margin-bottom:5px;">
+        <input id="ftfAudioInput" placeholder="OBS Audio Source (e.g. USB 3.0)" style="flex:2;padding:5px;border-radius:5px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box;">
+        <input id="ftfPeakDb" type="number" step="1" placeholder="-6 dB" title="Gun Peak Threshold (dB)" style="flex:1;padding:5px;border-radius:5px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box;">
       </div>
+      <label style="display:flex;align-items:center;gap:6px;margin-bottom:4px;font-size:11px;color:#cbd5e1;cursor:pointer;">
+        <input id="ftfRenameRec" type="checkbox">
+        Auto-set OBS Recording Filename
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;margin-bottom:4px;font-size:11px;color:#cbd5e1;cursor:pointer;">
+        <input id="ftfUseReplay" type="checkbox">
+        Save 5s Replay Buffer on Gun Peak
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;margin-bottom:6px;font-size:11px;color:#cbd5e1;cursor:pointer;">
+        <input id="ftfRecallGun" type="checkbox">
+        Auto-stop on Recall Gun (1.5–10s)
+      </label>
+      <div style="display:flex;gap:5px;margin-bottom:5px;">
+        <button id="ftfConnectBtn" style="flex:1;padding:6px;border:none;border-radius:5px;background:#38bdf8;color:#0f172a;font-weight:700;cursor:pointer;">Connect</button>
+        <button id="ftfToggleBtn" style="flex:1;padding:6px;border:none;border-radius:5px;background:#334155;color:#fff;font-weight:600;cursor:pointer;">Scene: OFF</button>
+        <button id="ftfGunBtn" style="flex:1;padding:6px;border:none;border-radius:5px;background:#334155;color:#fff;font-weight:600;cursor:pointer;">Gun: OFF</button>
+      </div>
+      <button id="ftfFalseStartBtn" style="width:100%;margin-bottom:6px;padding:6px;border:none;border-radius:5px;background:#ef4444;color:#fff;font-weight:700;cursor:pointer;">False Start (Stop &amp; Re-Arm)</button>
+      <div id="ftfAudioMeter" style="font-size:11px;color:#94a3b8;margin-bottom:3px;">Audio Peak: — dB</div>
       <div id="ftfLiveInfo" style="font-size:11px;color:#cbd5e1;word-break:break-word;">Detected: —</div>
     </div>
   `;
@@ -119,9 +170,18 @@
   const distEl = panel.querySelector('#ftfDistScene');
   const otherEl = panel.querySelector('#ftfOtherScene');
   const selectorEl = panel.querySelector('#ftfSelector');
+  const heatSelectorEl = panel.querySelector('#ftfHeatSelector');
+  const audioInputEl = panel.querySelector('#ftfAudioInput');
+  const peakDbEl = panel.querySelector('#ftfPeakDb');
+  const renameRecEl = panel.querySelector('#ftfRenameRec');
+  const useReplayEl = panel.querySelector('#ftfUseReplay');
+  const recallGunEl = panel.querySelector('#ftfRecallGun');
   const statusEl = panel.querySelector('#ftfObsStatus');
   const connectBtn = panel.querySelector('#ftfConnectBtn');
   const toggleBtn = panel.querySelector('#ftfToggleBtn');
+  const gunBtn = panel.querySelector('#ftfGunBtn');
+  const falseStartBtn = panel.querySelector('#ftfFalseStartBtn');
+  const audioMeterEl = panel.querySelector('#ftfAudioMeter');
   const liveInfoEl = panel.querySelector('#ftfLiveInfo');
 
   obsUrlEl.value = saved.obsUrl || 'ws://127.0.0.1:4455';
@@ -129,7 +189,14 @@
   distEl.value = saved.distScene || '';
   otherEl.value = saved.otherScene || '';
   selectorEl.value = saved.selector || '';
+  heatSelectorEl.value = saved.heatSelector || '';
+  audioInputEl.value = saved.audioInput || 'USB';
+  peakDbEl.value = saved.peakDb !== undefined ? saved.peakDb : '-6';
+  renameRecEl.checked = saved.renameRec !== undefined ? Boolean(saved.renameRec) : true;
+  useReplayEl.checked = saved.useReplay !== undefined ? Boolean(saved.useReplay) : true;
+  recallGunEl.checked = saved.recallGun !== undefined ? Boolean(saved.recallGun) : false;
   let autoEnabled = Boolean(saved.autoEnabled);
+  let gunEnabled = Boolean(saved.gunEnabled);
 
   minBtn.addEventListener('click', () => {
     const hidden = bodyEl.style.display === 'none';
@@ -144,17 +211,69 @@
       distScene: distEl.value,
       otherScene: otherEl.value,
       selector: selectorEl.value,
-      autoEnabled
+      heatSelector: heatSelectorEl.value,
+      audioInput: audioInputEl.value,
+      peakDb: peakDbEl.value,
+      renameRec: renameRecEl.checked,
+      useReplay: useReplayEl.checked,
+      recallGun: recallGunEl.checked,
+      autoEnabled,
+      gunEnabled
     }));
   }
-  [obsUrlEl, sprintEl, distEl, otherEl, selectorEl].forEach(el => el.addEventListener('change', save));
+  [
+    obsUrlEl, sprintEl, distEl, otherEl, selectorEl, heatSelectorEl,
+    audioInputEl, peakDbEl, renameRecEl, useReplayEl, recallGunEl
+  ].forEach(el => el.addEventListener('change', save));
 
   function updateToggleUI() {
-    toggleBtn.textContent = autoEnabled ? 'Auto: ON' : 'Auto: OFF';
+    toggleBtn.textContent = autoEnabled ? 'Scene: ON' : 'Scene: OFF';
     toggleBtn.style.background = autoEnabled ? '#22c55e' : '#334155';
     toggleBtn.style.color = autoEnabled ? '#0f172a' : '#fff';
+
+    gunBtn.textContent = gunEnabled ? 'Gun: ON' : 'Gun: OFF';
+    gunBtn.style.background = gunEnabled ? '#f59e0b' : '#334155';
+    gunBtn.style.color = gunEnabled ? '#0f172a' : '#fff';
   }
   updateToggleUI();
+
+  // --- OBS WebSocket v5 Client ---
+  let ws = null;
+  let obsReady = false;
+  let reqId = 1;
+  let isRecording = false;
+  let gunStartTime = 0;
+  let rearmCooldownUntil = 0;
+
+  async function sha256Base64(str) {
+    const buf = new TextEncoder().encode(str);
+    const hash = await crypto.subtle.digest('SHA-256', buf);
+    return btoa(String.fromCharCode(...new Uint8Array(hash)));
+  }
+
+  function sendObsRequest(requestType, requestData = {}) {
+    if (!obsReady || !ws) return;
+    ws.send(JSON.stringify({
+      op: 6,
+      d: { requestType, requestId: `ftf_${reqId++}`, requestData }
+    }));
+  }
+
+  function triggerFalseStart(reason) {
+    if (!obsReady) return;
+    if (isRecording) {
+      sendObsRequest('StopRecord');
+    }
+    gunStartTime = 0;
+    rearmCooldownUntil = Date.now() + 1500;
+    if (gunEnabled && useReplayEl.checked) {
+      sendObsRequest('StartReplayBuffer');
+    }
+    audioMeterEl.textContent = `${reason} -> Stopped & Re-Armed`;
+    audioMeterEl.style.color = '#ef4444';
+  }
+
+  falseStartBtn.addEventListener('click', () => triggerFalseStart('False Start'));
 
   toggleBtn.addEventListener('click', () => {
     autoEnabled = !autoEnabled;
@@ -163,15 +282,53 @@
     if (autoEnabled) checkAndSwitch(true);
   });
 
-  // --- OBS WebSocket v5 Client ---
-  let ws = null;
-  let obsReady = false;
-  let reqId = 1;
+  gunBtn.addEventListener('click', () => {
+    gunEnabled = !gunEnabled;
+    save();
+    updateToggleUI();
+    if (gunEnabled && obsReady && useReplayEl.checked) {
+      sendObsRequest('StartReplayBuffer');
+    }
+  });
 
-  async function sha256Base64(str) {
-    const buf = new TextEncoder().encode(str);
-    const hash = await crypto.subtle.digest('SHA-256', buf);
-    return btoa(String.fromCharCode(...new Uint8Array(hash)));
+  function handleVolumeMeters(inputs) {
+    const target = audioInputEl.value.trim().toLowerCase();
+    if (!target || !Array.isArray(inputs)) return;
+
+    const match = inputs.find(i => (i.inputName || '').toLowerCase().includes(target));
+    if (!match || !Array.isArray(match.inputLevelsMul)) return;
+
+    let maxLinear = 0;
+    for (const ch of match.inputLevelsMul) {
+      const val = Array.isArray(ch) ? (ch[1] ?? ch[0] ?? 0) : 0;
+      if (val > maxLinear) maxLinear = val;
+    }
+
+    const db = maxLinear > 0 ? 20 * Math.log10(maxLinear) : -100;
+    const thresholdDb = Number(peakDbEl.value);
+
+    if (Date.now() > rearmCooldownUntil) {
+      audioMeterEl.textContent = `Audio (${match.inputName}): ${db.toFixed(1)} dB${isRecording ? ' [REC]' : ''}`;
+      audioMeterEl.style.color = db >= thresholdDb ? '#f59e0b' : '#94a3b8';
+    }
+
+    if (!gunEnabled || !obsReady || Number.isNaN(thresholdDb) || db < thresholdDb) return;
+
+    const now = Date.now();
+    if (now < rearmCooldownUntil) return;
+
+    if (!isRecording) {
+      // First gun shot -> start recording (+ 5s Replay Buffer)
+      gunStartTime = now;
+      rearmCooldownUntil = now + 1500; // ignore 1.5s echo
+      if (useReplayEl.checked) sendObsRequest('SaveReplayBuffer');
+      sendObsRequest('StartRecord');
+      audioMeterEl.textContent = `GUN PEAK (${db.toFixed(1)} dB) -> Recording!`;
+      audioMeterEl.style.color = '#22c55e';
+    } else if (recallGunEl.checked && gunStartTime > 0 && now - gunStartTime <= 10000) {
+      // Recall gun within 1.5s-10s -> stop and re-arm for restart
+      triggerFalseStart('Recall Gun');
+    }
   }
 
   function connectOBS() {
@@ -184,7 +341,7 @@
       const msg = JSON.parse(ev.data);
       if (msg.op === 0) {
         const auth = msg.d.authentication;
-        const identify = { rpcVersion: 1 };
+        const identify = { rpcVersion: 1, eventSubscriptions: 2047 | 65536 };
         if (auth) {
           const secret = await sha256Base64(obsPassEl.value + auth.salt);
           identify.authentication = await sha256Base64(secret + auth.challenge);
@@ -194,12 +351,26 @@
         obsReady = true;
         statusEl.textContent = 'Connected';
         statusEl.style.color = '#22c55e';
+        sendObsRequest('GetRecordStatus');
+        if (gunEnabled && useReplayEl.checked) {
+          sendObsRequest('StartReplayBuffer');
+        }
         checkAndSwitch(true);
+      } else if (msg.op === 7 && msg.d.requestType === 'GetRecordStatus') {
+        isRecording = Boolean(msg.d.responseData?.outputActive);
+      } else if (msg.op === 5) {
+        if (msg.d.eventType === 'InputVolumeMeters') {
+          handleVolumeMeters(msg.d.eventData?.inputs);
+        } else if (msg.d.eventType === 'RecordStateChanged') {
+          isRecording = Boolean(msg.d.eventData?.outputActive);
+          if (!isRecording) gunStartTime = 0;
+        }
       }
     };
 
     ws.onclose = () => {
       obsReady = false;
+      isRecording = false;
       statusEl.textContent = 'Disconnected';
       statusEl.style.color = '#ef4444';
     };
@@ -207,32 +378,44 @@
 
   connectBtn.addEventListener('click', connectOBS);
 
-  function setOBSScene(sceneName) {
-    if (!obsReady || !ws || !sceneName) return;
-    ws.send(JSON.stringify({
-      op: 6,
-      d: {
-        requestType: 'SetCurrentProgramScene',
-        requestId: `ftf_${reqId++}`,
-        requestData: { sceneName }
-      }
-    }));
+  function setOBSRecordingFilename(eventTitle, heatText) {
+    const prefix = sanitizeFilename([eventTitle, heatText].filter(Boolean).join('_'));
+    if (!prefix) return;
+    sendObsRequest('SetProfileParameter', {
+      parameterCategory: 'Output',
+      parameterName: 'FilenameFormatting',
+      parameterValue: `${prefix}_%CCYY-%MM-%DD_%hh-%mm-%ss`
+    });
   }
 
-  let lastTitle = '';
+  let lastKey = '';
   function checkAndSwitch(force = false) {
-    const title = extractEventText(selectorEl.value.trim());
-    if (!title) return;
-    if (!force && title === lastTitle) return;
-    lastTitle = title;
+    const { eventTitle, heatText } = extractEventAndHeat(
+      selectorEl.value.trim(),
+      heatSelectorEl.value.trim()
+    );
+    if (!eventTitle) return;
 
-    const kind = classifyEvent(title);
-    liveInfoEl.textContent = `Detected: ${title} (${kind.toUpperCase()})`;
+    const key = `${eventTitle}||${heatText}`;
+    if (!force && key === lastKey) return;
+    lastKey = key;
+
+    const kind = classifyEvent(eventTitle);
+    const label = [eventTitle, heatText].filter(Boolean).join(' - ');
+    liveInfoEl.textContent = `Detected: ${label} (${kind.toUpperCase()})`;
 
     if (!autoEnabled || !obsReady) return;
-    if (kind === 'sprint' && sprintEl.value.trim()) setOBSScene(sprintEl.value.trim());
-    else if (kind === 'distance' && distEl.value.trim()) setOBSScene(distEl.value.trim());
-    else if (kind === 'other' && otherEl.value.trim()) setOBSScene(otherEl.value.trim());
+    if (kind === 'sprint' && sprintEl.value.trim()) {
+      sendObsRequest('SetCurrentProgramScene', { sceneName: sprintEl.value.trim() });
+    } else if (kind === 'distance' && distEl.value.trim()) {
+      sendObsRequest('SetCurrentProgramScene', { sceneName: distEl.value.trim() });
+    } else if (kind === 'other' && otherEl.value.trim()) {
+      sendObsRequest('SetCurrentProgramScene', { sceneName: otherEl.value.trim() });
+    }
+
+    if (renameRecEl.checked) {
+      setOBSRecordingFilename(eventTitle, heatText);
+    }
   }
 
   const observer = new MutationObserver(() => checkAndSwitch(false));
